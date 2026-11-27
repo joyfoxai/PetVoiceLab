@@ -12,6 +12,7 @@ import { petContour, prosodyToTrack } from "../params/prosody.ts";
 import { hasCjk, textToProsody } from "../params/textprosody.ts";
 import { decodeTelemetry, type Telemetry, type VoiceBody, type VoiceTrack } from "../params/protocol.ts";
 import { ageWords, drawCard, drawWave, MOOD_ZH } from "./card.ts";
+import { PettingScene } from "./petting.ts";
 import { drawChart } from "./chart.ts";
 import { COATS, CutawayFx, DEFAULT_VIEW, drawCutaway, NEON, type CoatId } from "./cutaway.ts";
 import { shareUrl, specFromLocation } from "./share.ts";
@@ -134,6 +135,37 @@ export class App {
   private fitPcm: Float32Array[] = [];
   private fitTimer = 0;
   private beforeFit: PetSpec | null = null;
+  private readonly catScene = new PettingScene(zone => {
+    if(this.mic || this.fitMic)return;
+    const mood=zone==="tail"?"curious":"happy";
+    if(this.spec.mood===mood)return;
+    this.spec={...this.spec,mood};
+    this.derive();
+    this.audio.setBody(this.body);
+    this.lastCall=null;
+    this.requestRest();
+    this.syncControls();
+    if(this.talk)this.rebuildTalk();
+  });
+  private stroke: { id: number; x: number; y: number; moved: boolean; head: boolean } | null = null;
+  private purring = false;
+  private get pettable() { return !this.xrayOn && this.catScene.photo.naturalWidth > 0; }
+
+  private endStroke(respond = false): void {
+    const stroke = this.stroke;
+    if (stroke) $("stage").style.cursor = "";
+    this.stroke = null;
+    this.catScene.release();
+    if (this.purring) {
+      this.audio.stop();
+      this.audio.setMaster(1);
+    }
+    this.purring = false;
+    if (!respond || !stroke || !this.pettable || this.mic || this.fitMic) return;
+    if (!stroke.moved) this.replayCurrent();
+    else if (stroke.head && this.audio.ctx) this.audio.play(makeCall(this.character, this.signature(), { intensity: .55 }));
+  }
+
   private lastTurn = 0;
   coat: CoatId = "orange";
   /** 0 = the pet's outside, 1 = see-through */
@@ -170,6 +202,7 @@ export class App {
 
   /** Change the pet. `audition`: play its signature call once the body is in. */
   setSpec(patch: Partial<PetSpec>, audition = false): void {
+    this.endStroke();
     const speciesChanged = patch.species !== undefined && patch.species !== this.spec.species;
     this.spec = { ...this.spec, ...patch };
     this.derive();
@@ -197,6 +230,7 @@ export class App {
 
   /** Touch → call. */
   sing(id?: CallId): void {
+    this.endStroke();
     if (id) this.lastCall = id;
     const call = id ?? MOOD_CALL[this.spec.species][this.spec.mood];
     void this.audio.start().then(() => {
@@ -226,6 +260,7 @@ export class App {
     const lo = key === "texture" ? -1 : 0;
     const v = Math.round(Math.min(1, Math.max(lo, value)) * 100) / 100;
     if (v === this.spec[key]) return;
+    this.endStroke();
     if (!this.adjusting) {
       this.stopOriginal();
       this.stopPetLoop();
@@ -248,6 +283,7 @@ export class App {
 
   tab: "call" | "talk" = "call";
   private setTab(tab: App["tab"]): void {
+    this.endStroke();
     if (tab !== this.tab) {
       this.stopOriginal();
       this.stopPetLoop();
@@ -303,6 +339,17 @@ export class App {
       return Math.hypot(a.x - b.x, a.y - b.y);
     };
     stage.addEventListener("pointerdown", (e) => {
+      if (this.pettable) {
+        if (this.stroke || e.button !== 0 || this.mic || this.fitMic) return;
+        const point = this.catScene.point(e.offsetX, e.offsetY,e.pointerType==="touch");
+        if (!point) return;
+        this.catScene.endKey();
+        this.stroke = { id: e.pointerId, x: e.clientX, y: e.clientY, moved: false, head: point.x < .46 };
+        this.catScene.touch(point.x, point.y, e.pointerType==="pen"?.86+.13*e.pressure:.90);
+        stage.style.cursor = this.catScene.hasHand ? "none" : "grabbing";
+        stage.setPointerCapture(e.pointerId);
+        return;
+      }
       touches.set(e.pointerId, { x: e.clientX, y: e.clientY });
       stage.setPointerCapture(e.pointerId);
       if (touches.size === 2) {
@@ -316,6 +363,36 @@ export class App {
       drag = { mode: onNose ? "snout" : "turn", x: e.clientX, y: e.clientY, yaw: this.fx.view.yaw, pitch: this.fx.view.pitch, snout: this.spec.snout, moved: false };
     });
     stage.addEventListener("pointermove", (e) => {
+      const stroke = this.stroke;
+      if (stroke && stroke.id === e.pointerId) {
+        const point = this.catScene.point(e.offsetX, e.offsetY,e.pointerType==="touch");
+        if (!point) { this.endStroke(); return; }
+        const distance = Math.hypot(e.clientX - stroke.x, e.clientY - stroke.y);
+        if (!stroke.moved && distance < 7) return;
+        stroke.moved = true;
+        stroke.head = point.x < .46;
+        const strength = e.pressure>0 && (e.pointerType==="pen" || (e.pointerType==="touch" && Math.abs(e.pressure-.5)>.018)) ? .86+.13*e.pressure : .90;
+        this.catScene.touch(point.x, point.y, strength);
+        stroke.x = e.clientX;
+        stroke.y = e.clientY;
+        if (!this.purring && this.audio.running) {
+          this.stopOriginal();
+          this.stopPetLoop();
+          this.playingTalk = false;
+          this.audio.play(makeCall(this.character, this.spec.species==="dog"?"pant":"purr", { intensity: strength }), { loop: true });
+          this.purring = true;
+        }
+        if (this.purring) this.audio.setMaster(.55 + strength * .45);
+        return;
+      }
+      if (this.pettable) {
+        const point=this.catScene.point(e.offsetX,e.offsetY);
+        if(point && e.pointerType==="mouse") this.catScene.touch(point.x,point.y,.90);
+        else this.catScene.release();
+        stage.style.cursor=point?(this.catScene.hasHand?"none":"grab"):"default";
+        return;
+      }
+      stage.style.cursor = "";
       if (touches.has(e.pointerId)) touches.set(e.pointerId, { x: e.clientX, y: e.clientY });
       if (pinch && touches.size === 2) {
         this.adjust("size", pinch.size + Math.log2(spread() / pinch.dist) * 0.55);
@@ -336,6 +413,14 @@ export class App {
       this.fx.view.pitch = Math.max(-0.7, Math.min(0.9, drag.pitch + dy * 0.006));
     });
     const release = (e: PointerEvent) => {
+      if (this.stroke?.id === e.pointerId) {
+        this.endStroke(e.type === "pointerup");
+        if (e.type === "pointerup" && e.pointerType === "mouse" && this.pettable) {
+          const point=this.catScene.point(e.offsetX,e.offsetY);
+          if(point)this.catScene.touch(point.x,point.y,.90);
+        }
+        return;
+      }
       touches.delete(e.pointerId);
       if (pinch) {
         if (touches.size < 2) {
@@ -352,11 +437,15 @@ export class App {
     };
     stage.addEventListener("pointerup", release);
     stage.addEventListener("pointercancel", release);
+    stage.addEventListener("pointerleave",()=>{ if(!this.stroke) this.catScene.release(); });
+    stage.addEventListener("lostpointercapture", e => { if (this.stroke?.id === e.pointerId) this.endStroke(); });
+    window.addEventListener("blur", () => this.endStroke());
     let wheelTimer = 0;
     stage.addEventListener(
       "wheel",
       (e) => {
         e.preventDefault();
+        if (this.pettable) return;
         this.adjust("size", this.spec.size - e.deltaY * 0.0011);
         clearTimeout(wheelTimer);
         wheelTimer = window.setTimeout(() => this.endAdjust(), 380);
@@ -364,6 +453,11 @@ export class App {
       { passive: false },
     );
     stage.addEventListener("keydown", (e) => {
+      if(this.pettable && (e.key===" " || e.key.toLowerCase()==="t")){
+        e.preventDefault();
+        if(!e.repeat && !this.mic && !this.fitMic)this.catScene.beginKey(e.key===" "?"back":"tail");
+        return;
+      }
       const step = { ArrowLeft: [-0.12, 0], ArrowRight: [0.12, 0], ArrowUp: [0, -0.08], ArrowDown: [0, 0.08] }[e.key];
       if (step) {
         e.preventDefault();
@@ -375,6 +469,8 @@ export class App {
         this.replayCurrent();
       }
     });
+    stage.addEventListener("keyup",e=>{if(e.key===" "||e.key.toLowerCase()==="t")this.catScene.endKey();});
+    stage.addEventListener("blur",()=>this.catScene.endKey());
     stage.addEventListener("dblclick", () => {
       this.fx.view = { ...DEFAULT_VIEW };
       this.lastTurn = 0;
@@ -396,6 +492,7 @@ export class App {
     document.querySelectorAll<HTMLButtonElement>(".tabs button").forEach((b) => b.addEventListener("click", () => this.setTab(b.dataset.tab as App["tab"])));
     // see-through: the airway inside, labels, and the numbers
     $("xray").addEventListener("click", () => {
+      this.endStroke();
       this.xrayOn = !this.xrayOn;
       $("xray").setAttribute("aria-pressed", String(this.xrayOn));
       this.syncReadouts();
@@ -591,6 +688,8 @@ export class App {
   }
 
   private syncReadouts(): void {
+    const dogCoat=["white","tan","shiba","brown"].includes(this.coat);
+    this.catScene.select(dogCoat === (this.spec.species==="dog") ? this.coat : this.spec.species==="dog"?"shiba":"orange");
     const s = this.spec;
     const c = this.character;
     const word = (v: number, words: string[]) => words[Math.min(words.length - 1, Math.floor(v * words.length))];
@@ -611,7 +710,7 @@ export class App {
     $("preset-label").textContent = name + " · " + (s.species === "cat" ? "猫" : "狗");
     $("pet-output").textContent = name + "的声音";
     $("play-pet").textContent = "▶ 听" + name + "学说话";
-    $("start-hint").textContent = "▷ 点" + name + "，再听一次";
+    $("start-hint").textContent = !this.xrayOn ? `现在${MOOD_ZH[s.mood]} · 轻点试听 · 滑动抚摸` : "▷ 点" + name + "，再听一次";
     this.syncTalkButtons();
   }
 
@@ -1132,12 +1231,13 @@ export class App {
       { x: sculpt.right, y: top, w: sound.left - sculpt.right, h: h - top - 48 };
     this.xray += ((this.xrayOn ? 1 : 0) - this.xray) * 0.16;
     const portrait = mobile ? area : { x: area.x - area.w * 0.16, y: area.y - area.h * 0.16, w: area.w * 1.32, h: area.h * 1.32 };
-    if (tele) drawCutaway(g, portrait, tele, this.body, this.spec, this.fx, { time: now / 1000, labels: true, maxTract: MAX_TRACT[this.spec.species], sway, coat: COATS[this.coat], xray: this.xray, handles: !this.xrayOn });
+    if (this.pettable) this.catScene.draw(g, area, mobile ? sound.top : h, this.spec.size, this.still ? 0 : now / 1000, live ? live.gate * live.frame.jaw : 0);
+    else if (tele) drawCutaway(g, portrait, tele, this.body, this.spec, this.fx, { time: now / 1000, labels: true, maxTract: MAX_TRACT[this.spec.species], sway, coat: COATS[this.coat], xray: this.xray, handles: !this.xrayOn });
     const hint = $("start-hint");
     hint.style.left = `${area.x + area.w / 2}px`;
     hint.style.top = `${mobile ? sound.top - 38 : h - 60}px`;
     if (live) {
-      $("stage-foot").textContent = !this.xrayOn ? "" : live.voicing > 0.3 && live.gate > 0.05 ? `声带 ${Math.round(live.f0)} Hz · 嘴张开 ${(live.frame.jaw * 100).toFixed(0)}%` : live.gate > 0.05 ? "只有气流，声带没有振动" : "";
+      $("stage-foot").textContent = !this.xrayOn ? (this.purring ? (this.spec.species==="dog"?"正在轻喘":"正在呼噜") : "") : live.voicing > 0.3 && live.gate > 0.05 ? `声带 ${Math.round(live.f0)} Hz · 嘴张开 ${(live.frame.jaw * 100).toFixed(0)}%` : live.gate > 0.05 ? "只有气流，声带没有振动" : "";
       // telemetry lags by the output latency: do not mistake the moment before the call for its end
       if (live.trackTime < 0 && now - this.talkStartedAt > 400) this.playingTalk = false;
     }
